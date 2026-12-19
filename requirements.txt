@@ -1,0 +1,5 @@
+# Phase 1: verified on Python 3.13.7 (2026-12-20)
+mcp==1.30.0
+streamlit==1.68.0
+httpx==0.29.0
+pytest==9.2.0

@@ -1,0 +1,734 @@
+# Technical Documentation — AI-Powered Employee HR Assistant Using MCP
+
+> **Purpose:** Complete technical reference for developers and users of this
+> project — architecture, technology stack, MCP tool contracts, database design,
+> agent workflow, human-in-the-loop approval, Streamlit screens, roadmap, testing
+> scenarios, and the master project prompt.
+>
+> **How to use this file:** [`README.md`](../readme.md) is the short user-facing
+> overview (what it is + how to get started). This document is the single,
+> separate reference to consult for *how it works, why it is designed that way,
+> and what is planned next*. Keep both updated together.
+>
+> **Current status (2026-12-20):** Phase 1 — Environment setup — is complete.
+> The folders under `agent/`, `config/`, `database/`, `mcp_client/`,
+> `mcp_server/`, `services/`, `approvals/`, `monitoring/`, `policies/`, and
+> `tests/` currently contain only `.gitkeep` placeholders. Everything beyond
+> Phase 1 described below is the **approved design / target implementation**,
+> not yet-built code. Sections are marked accordingly.
+
+---
+
+## Table of contents
+
+1. [Project overview](#1-project-overview)
+2. [Technology stack](#2-technology-stack)
+3. [System architecture](#3-system-architecture)
+4. [Project structure](#4-project-structure)
+5. [Configuration](#5-configuration)
+6. [Setup and prerequisites](#6-setup-and-prerequisites)
+7. [Functional modules](#7-functional-modules)
+8. [MCP tools](#8-mcp-tools)
+9. [Agentic AI workflow](#9-agentic-ai-workflow)
+10. [Human-in-the-loop approval](#10-human-in-the-loop-approval)
+11. [Database design and access control](#11-database-design-and-access-control)
+12. [Streamlit screens](#12-streamlit-screens)
+13. [Monitoring, logging, and error handling](#13-monitoring-logging-and-error-handling)
+14. [Security principles](#14-security-principles)
+15. [Development roadmap](#15-development-roadmap)
+16. [Testing scenarios](#16-testing-scenarios)
+17. [Current status and first milestone](#17-current-status-and-first-milestone)
+18. [Troubleshooting / FAQ](#18-troubleshooting--faq)
+19. [Glossary](#19-glossary)
+- [Appendix A — Master prompt for an AI coding agent](#appendix-a--master-prompt-for-an-ai-coding-agent)
+- [Appendix B — Example conversations](#appendix-b--example-conversations)
+
+---
+
+## 1. Project overview
+
+### 1.1 What we are building
+
+An AI-powered HR assistant that lets employees interact with HR systems in
+natural language instead of navigating multiple HR portals — e.g.:
+
+- *"How many leave days do I have remaining?"*
+- *"Apply for leave from January 5 to January 7."*
+- *"Show me the maternity leave policy."*
+- *"Who is the manager of employee EMP102?"*
+- *"What is the work-from-home policy?"*
+- *"Show my previous leave requests."*
+
+The assistant understands the question, identifies the appropriate MCP tool,
+executes it, retrieves information from the database or policy documents, and
+generates a meaningful response.
+
+### 1.2 Core architectural principle
+
+> The LLM decides **which** tool is relevant; the actual operation is executed
+> by Python tools through the **Model Context Protocol (MCP)**. The LLM never
+> directly modifies database records, and sensitive write operations require
+> explicit human approval before execution.
+
+MCP is the communication protocol between the AI application and external
+tools. It is not itself the AI agent or the reasoning engine.
+
+This document is written so that a developer or AI coding assistant (Cursor,
+Claude Code, Windsurf, GitHub Copilot, etc.) can understand: (1) what we are
+building, (2) why, (3) how the architecture should work, (4) which technologies
+to use, (5) how MCP client–server communication works, (6) how the AI discovers
+and executes tools dynamically, (7) how human approval works, and (8) how to
+implement and test everything step by step.
+
+---
+
+## 2. Technology stack
+
+| Component | Technology | Notes |
+|---|---|---|
+| Programming language | Python 3.13 (3.10+ supported) | Verified on Python 3.13.7 |
+| AI model | Qwen 2.5 (local) | Exact tag must be tested for tool-calling support in Phase 5 |
+| Local inference | Ollama | `http://localhost:11434` by default |
+| Agent framework | Python-based custom agent | No external agent framework |
+| Tool integration | MCP (official Python SDK) | Client–server architecture |
+| Frontend | Streamlit | Chat, dashboard, approval center, monitoring |
+| Database | SQLite (initially) | Local file, gitignored |
+| Testing | pytest | Unit, integration, end-to-end |
+
+Exact verified dependency versions are pinned in
+[`requirements.txt`](../requirements.txt):
+
+```text
+mcp==1.30.0
+streamlit==1.68.0
+httpx==0.29.0
+pytest==9.2.0
+```
+
+---
+
+## 3. System architecture
+
+```mermaid
+flowchart TD
+    EMP[Employee] --> UI[Streamlit UI]
+    UI --> AGENT[Python Agent]
+    AGENT --> OLLAMA[Ollama Client]
+    OLLAMA --> LLM[Qwen 2.5 LLM]
+    LLM --> INTENT[Intent Analysis / Tool Selection]
+    INTENT -->|read operations| MCP_C[MCP Client<br/>Tool Discovery]
+    INTENT -->|write operations:<br/>approval checkpoint| APPROVE[Human-in-the-Loop<br/>Approval]
+    APPROVE --> MCP_C
+    MCP_C --> MCP_S[MCP Server]
+    MCP_S --> EMP_T[Employee Tools]
+    MCP_S --> LEAVE_T[Leave Tools]
+    MCP_S --> POL_T[HR Policy Tools]
+    EMP_T --> DATA[(Data Sources)]
+    LEAVE_T --> DATA
+    POL_T --> DATA
+    DATA --> SQLITE[(SQLite)]
+    DATA --> POLICIES[Policy Files]
+    MCP_S -->|structured result| MCP_C
+    MCP_C --> AGENT
+    AGENT --> LLM
+    LLM -->|natural-language answer| UI
+```
+
+**Request flow (read operation):**
+
+1. Employee → Streamlit UI → Python agent → Ollama → Qwen 2.5 (intent analysis,
+   tool selection).
+2. Agent → MCP client (tool discovery) → MCP server → employee / leave / policy
+   tools → SQLite or policy files.
+3. Structured result returns MCP server → MCP client → Python agent →
+   Qwen 2.5 → natural-language response → Streamlit UI.
+
+**Write operations** (e.g. leave submission/cancellation) insert an approval
+checkpoint between tool selection and execution — see
+[Section 10](#10-human-in-the-loop-approval).
+
+**Design intent:** presentation (Streamlit), orchestration (agent), tool
+execution (MCP), business logic (services), and data access (database layer)
+stay separate, so an MCP problem, an LLM problem, and a business-logic problem
+can be distinguished and debugged independently.
+
+---
+
+## 4. Project structure
+
+Actual layout in this repository today (Phase 1). Files marked *(planned)*
+will be created in the phase shown in [Section 15](#15-development-roadmap).
+
+```text
+app.py                  # Streamlit entry point (Phase 7) — planned
+config/
+├── settings.py         # (planned Phase 2) env-based settings
+└── model_config.py     # (planned Phase 5) Ollama/model configuration
+agent/
+├── hr_agent.py         # (planned Phase 5) orchestration
+├── llm_client.py       # (planned Phase 5) Ollama client
+├── prompt_templates.py # (planned Phase 5)
+├── tool_selector.py    # (planned Phase 5) tool selection / fallback adapter
+└── conversation_manager.py  # (planned Phase 5) multi-turn context
+mcp_client/
+├── client.py           # (planned Phase 4) MCP connection/session
+├── tool_discovery.py   # (planned Phase 4) dynamic discovery
+└── tool_executor.py    # (planned Phase 4) invocation + error handling
+mcp_server/
+├── server.py           # (planned Phase 3) MCP server bootstrap
+├── employee_tools.py   # (planned Phase 3)
+├── leave_tools.py      # (planned Phase 3)
+├── policy_tools.py     # (planned Phase 3)
+└── approval_tools.py   # (planned Phase 3/6)
+services/
+├── employee_service.py # (planned Phase 2)
+├── leave_service.py    # (planned Phase 2)
+└── policy_service.py   # (planned Phase 2)
+database/
+├── connection.py       # (planned Phase 2)
+├── models.py           # (planned Phase 2)
+├── schema.sql          # (planned Phase 2)
+└── seed_data.py        # (planned Phase 2) fictional sample data
+policies/               # HR policy documents (markdown) — planned Phase 2
+├── leave_policy.md
+├── work_from_home_policy.md
+└── employee_handbook.md
+approvals/
+└── approval_manager.py # (planned Phase 6) single-use, server-verified approvals
+monitoring/
+├── execution_logger.py # (planned Phase 8/9 in README roadmap)
+└── trace_manager.py    # (planned)
+tests/
+├── test_employee_tools.py
+├── test_leave_tools.py
+├── test_policy_tools.py
+├── test_mcp_client.py
+├── test_agent.py
+└── test_end_to_end.py  # (all planned with their phases)
+data/                   # local SQLite database (gitignored)
+docs/
+└── TECHNICAL_DOCUMENTATION.md   # this file
+requirements.txt
+.env.example            # copy to .env; never commit .env
+.gitignore
+readme.md
+```
+
+> Keep the application modular — do not put everything into one Python file.
+
+---
+
+## 5. Configuration
+
+All configuration is via environment variables. Copy
+[`.env.example`](../.env.example) to `.env` and adjust; `.env` is gitignored
+and must never be committed.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama endpoint |
+| `OLLAMA_MODEL` | `qwen2.5-coder:latest` | Model tag used by the agent (alternative: `qwen2.5:7b`) |
+| `DATABASE_PATH` | `data/hr.db` | SQLite database file |
+| `POLICIES_DIR` | `policies` | HR policy documents directory |
+
+Secrets and credentials must live outside source code (`.env` locally,
+Streamlit secrets in deployment — `.streamlit/secrets.toml` is gitignored).
+
+---
+
+## 6. Setup and prerequisites
+
+**Prerequisites:** Python 3.10+, [Ollama](https://ollama.com) installed.
+
+```powershell
+# 1. Create and activate a virtual environment
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 2. Install dependencies
+pip install -r requirements.txt
+
+# 3. Configure environment
+Copy-Item .env.example .env
+
+# 4. Verify the environment
+.\.venv\Scripts\python.exe -c "import streamlit, mcp, httpx, pytest, sqlite3; print('Environment OK')"
+```
+
+**LLM model:** a Qwen 2.5 model must be available in Ollama before Phase 5:
+
+```powershell
+ollama pull qwen2.5-coder:latest   # or qwen2.5:7b
+ollama list
+```
+
+> Note: if Ollama isn't running, the first `ollama` command auto-starts the
+> server (and checks for updates), which takes a few seconds. The exact model
+> tag's tool-calling support is tested in Phase 5 — do not assume every
+> Qwen 2.5 variant supports native structured tool calls identically; if not,
+> implement a validated structured-output adapter (see
+> [Section 9](#9-agentic-ai-workflow)).
+
+---
+
+## 7. Functional modules
+
+The application is divided into six independent modules:
+
+| # | Module | Responsibilities |
+|---|---|---|
+| 1 | AI conversational assistant | Accept natural-language questions; maintain conversational context; identify intent; decide whether an MCP tool is required; generate human-readable responses |
+| 2 | Employee information management | Retrieve employee profiles; search by employee ID; retrieve department/manager/job details, subject to authorization |
+| 3 | Leave management | Check leave balance; submit leave requests; view leave history; check request status; cancel pending requests; require approval before submitting/cancelling |
+| 4 | HR policy retrieval | Retrieve and search policy documents in natural language; answer from policy documents with references/source sections; never fabricate unsupported policy information |
+| 5 | MCP tool orchestration | Connect MCP client↔server; discover tools dynamically (names, descriptions, input schemas); select the appropriate tool; execute calls; handle errors |
+| 6 | Monitoring and approvals | Display execution history; track tool discovery/execution; show tool inputs/outputs with sensitive values redacted; human approval workflows; monitor errors and execution time |
+
+---
+
+## 8. MCP tools
+
+*(Planned — Phase 3: MCP server; Phase 4: dynamic discovery in the client.)*
+
+Individual business operations are exposed as MCP tools through the official
+Python MCP SDK. Each tool must have: a unique name, a clear description, an
+input JSON schema, input validation, business logic, a structured response,
+error handling, and authorization checks.
+
+| Tool name | Purpose | Operation |
+|---|---|---|
+| `get_employee_details` | Retrieve employee profile | Read |
+| `search_employees` | Search employees | Read |
+| `get_manager_details` | Retrieve manager information | Read |
+| `get_leave_balance` | Check available leave | Read |
+| `get_leave_history` | Retrieve leave history | Read |
+| `submit_leave_request` | Submit leave application | **Write — approval required** |
+| `cancel_leave_request` | Cancel a leave request | **Write — approval required** |
+| `get_leave_request_status` | Check request status | Read |
+| `search_hr_policies` | Search policy documents | Read |
+| `get_policy_details` | Retrieve policy information | Read |
+
+### Example tool contract
+
+```text
+get_leave_balance(employee_id: str, leave_type: str)
+```
+
+Expected structured response:
+
+```json
+{
+  "success": true,
+  "employee_id": "EMP101",
+  "leave_type": "Casual Leave",
+  "total_leave": 12,
+  "used_leave": 4,
+  "available_leave": 8
+}
+```
+
+The MCP client must connect to the server, discover tools dynamically,
+retrieve their descriptions/schemas, make the definitions available to the
+agent, invoke the selected tool, process structured responses, and handle
+connection/execution failures. **Do not hardcode** a mapping of every user
+question to a specific tool.
+
+---
+
+## 9. Agentic AI workflow
+
+*(Planned — Phase 5.)* The agent dynamically selects tools instead of
+hardcoding conditions for every question.
+
+**Worked example — *"How many casual leaves do I have?"***
+
+1. **Receive query** — Streamlit captures the employee's question.
+2. **LLM reasoning** — Qwen 2.5 identifies intent: leave-balance retrieval.
+3. **Discover tools** — MCP client retrieves available tool definitions.
+4. **Select tool** — LLM selects `get_leave_balance`.
+5. **Prepare arguments** — agent supplies the authenticated employee ID
+   (from session, never from the LLM) and leave type "Casual Leave".
+6. **Execute** — MCP client invokes the server tool; tool queries SQLite.
+7. **Respond** — Qwen 2.5 converts the structured result to natural language.
+
+Example final response:
+
+> You currently have **8 Casual Leave days** available.
+> Total allocation: 12 days · Used: 4 days · Remaining: 8 days
+> *(Retrieved from the employee leave management system.)*
+
+**Technical requirement:** use Qwen 2.5's tool-calling capability **or** a
+controlled tool-selection adapter. Test the exact Ollama model tag first; if
+native tool calling is unavailable, implement a validated structured-output
+adapter. Support multi-turn conversations, and handle tool-execution errors
+explicitly — never silently ignore failures or report success when an
+operation failed.
+
+---
+
+## 10. Human-in-the-loop approval
+
+*(Planned — Phase 6.)* Sensitive write operations must not execute
+automatically.
+
+**Example — *"Apply for casual leave for January 5 to January 7"*:**
+
+1. Agent identifies leave-application intent.
+2. Agent retrieves employee identity from the **authenticated session**.
+3. Agent validates dates, leave type, leave balance, and applicable rules.
+4. Agent prepares a request and displays a preview:
+
+   | Field | Value |
+   |---|---|
+   | Employee ID | EMP101 |
+   | Leave type | Casual Leave |
+   | From / To | January 5 → January 7 |
+   | Duration | 3 days |
+
+5. Employee explicitly approves (real Streamlit interaction — `Approve` /
+   `Reject` buttons, not a decorative screen).
+6. Only after approval does the agent execute the MCP write tool.
+7. Agent returns the leave-request ID and submission status.
+
+**Backend guarantees:** the approval must belong to the authenticated
+employee, match the exact request payload, and be single-use (approval
+tokens or equivalent server-side state). The LLM must never approve its own
+actions. Rejecting an approval means **no** leave submission occurs.
+
+---
+
+## 11. Database design and access control
+
+*(Planned — Phase 2.)* SQLite initially, to avoid infrastructure complexity.
+Use fictional employee records for development.
+
+| Table | Important fields |
+|---|---|
+| `employees` | `employee_id`, `name`, `email`, `department_id`, `manager_id` |
+| `departments` | `department_id`, `department_name` |
+| `leave_balances` | `employee_id`, `leave_type`, `total_days`, `used_days` |
+| `leave_requests` | `request_id`, `employee_id`, `leave_type`, `start_date`, `end_date`, `status` |
+| `hr_policies` | `policy_id`, `title`, `category`, `document_path` |
+| `approvals` | `approval_id`, `request_id`, `approver_id`, `status`, `approved_at` |
+| `audit_logs` | `log_id`, `employee_id`, `action`, `timestamp`, `status` |
+
+Database operations go through separate service/repository layers. Do not
+hardcode employee information in business logic.
+
+### Role-based access control
+
+| Role | Access |
+|---|---|
+| Employee | Own information; submit own requests |
+| Manager | Permitted team information; approve requests |
+| HR administrator | Authorized HR records; manage policies |
+
+> Do not rely on an employee ID supplied by the LLM as proof of identity.
+> Derive identity from the authenticated session and enforce authorization at
+> the server/service layer. Employees must not access other employees'
+> private information without authorization.
+
+---
+
+## 12. Streamlit screens
+
+*(Planned — Phase 7.)* Four main screens:
+
+1. **AI Chat** — Employee conversations and HR queries.
+2. **Employee Dashboard** — Profile, leave balances, request history. (The
+   master prompt in Appendix A also lists a *Leave Management* screen.)
+3. **Approval Center** — Pending requests and approval actions (real
+   Approve/Reject interactions).
+4. **Agent Monitoring** — MCP tools, execution traces, error logs (see
+   [Section 13](#13-monitoring-logging-and-error-handling)).
+
+---
+
+## 13. Monitoring, logging, and error handling
+
+*(Planned — Phase 6/8–9.)* The monitoring screen tracks, per interaction:
+
+- User query and detected intent
+- Selected MCP tool and its input arguments (**sensitive values redacted**)
+- Tool execution status and response summary
+- LLM response, approval status, and total execution duration
+
+Do **not** expose chain-of-thought reasoning — log operational events and
+concise decision summaries instead.
+
+Handle explicitly (with structured logs): Ollama connection failures, MCP
+server connection failures, tool-discovery failures, invalid tool arguments,
+database errors, authorization failures, model timeouts, and unexpected LLM
+responses.
+
+---
+
+## 14. Security principles
+
+- The LLM never directly accesses or modifies the database — only MCP tools do.
+- Identity comes from the authenticated session, never from LLM-supplied IDs.
+- Authorization is enforced at the server/service layer (RBAC, Section 11).
+- Write operations require verified, single-use, payload-bound human approval;
+  the LLM can never approve its own calls (Section 10).
+- Sensitive tool inputs/outputs are redacted in monitoring/logs.
+- Secrets live in `.env` / Streamlit secrets, never in source code; `.env`,
+  `*.db`, and `.streamlit/secrets.toml` are gitignored.
+- Never fabricate employee records or HR policy information; unknown questions
+  get an honest "no match" response, not a hallucinated answer.
+- Prefer official SDKs and documented APIs; pin dependency versions.
+
+---
+
+## 15. Development roadmap
+
+Built bottom-up, one verified phase at a time. Do not generate the entire
+project in one go — it is harder to debug and validate. Recommendation:
+start with the MCP server before the AI agent; make the employee/leave tools
+work independently, then connect the MCP client, then integrate Qwen 2.5.
+This makes it easy to distinguish an MCP problem from an LLM problem from a
+business-logic problem.
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 — Environment setup | Python venv, dependencies (`requirements.txt`), project structure, `.env.example` | ✅ Done |
+| 2 — Database & business services | SQLite schema, seed data, employee/leave/policy services, unit tests | Planned |
+| 3 — MCP server | 10 HR tools, schemas + validation, tested independently | Planned |
+| 4 — MCP client | Dynamic tool discovery and execution over an MCP-supported transport | Planned |
+| 5 — Agent + Ollama/Qwen | Orchestration, tool selection/calling (exact model tag tested first), multi-turn conversation, error handling | Planned |
+| 6 — Human-in-the-loop approval | Approval preview, payload-bound single-use approval state, execute writes only after approval | Planned |
+| 7 — Streamlit UI | Chat, dashboard, approval center, monitoring | Planned |
+| 8 — Testing & validation | Unit, MCP integration, tool-selection, end-to-end, authorization/security, edge-case tests | Planned |
+| 9 — Documentation & finalization | Architecture docs, setup, tool contracts, screenshots/examples, GitHub-ready repo | Planned (this file is part of it) |
+
+> What you should learn at each stage: Python architecture → SQLite/SQL → MCP
+> fundamentals → MCP client communication → Ollama/Qwen → agentic tool
+> selection → human-in-the-loop → Streamlit → pytest → observability.
+
+---
+
+## 16. Testing scenarios
+
+*(Planned — written alongside each module from Phase 2 onward; full suite in
+Phase 8.)* Use isolated test databases and mock LLM responses where
+appropriate.
+
+| Test scenario | Expected result |
+|---|---|
+| Ask for leave balance | Correct balance retrieved |
+| Ask for employee details | Correct, authorized profile retrieved |
+| Search HR policy | Relevant policy returned, with source reference |
+| Submit leave request | Approval requested **before** execution |
+| Reject leave approval | No leave submission |
+| Approve leave request | Leave request submitted exactly once |
+| Invalid employee ID | Appropriate error |
+| Insufficient leave balance | Request rejected |
+| Unauthorized employee lookup | Access denied |
+| Unknown HR question | No fabricated response |
+| MCP server unavailable | Graceful error |
+| Invalid tool arguments | Validation error |
+
+Test suites (planned): `test_employee_tools.py`, `test_leave_tools.py`,
+`test_policy_tools.py`, `test_mcp_client.py`, `test_agent.py` (incl.
+tool-selection and approval-workflow tests), `test_end_to_end.py`.
+
+---
+
+## 17. Current status and first milestone
+
+**Today:** Phase 1 complete — venv, pinned dependencies, directory skeleton
+(`.gitkeep` placeholders), `.env.example`, and this documentation.
+
+**Milestone 1 target outcome** (before advanced features):
+
+- [ ] Ollama successfully runs Qwen 2.5
+- [ ] MCP server starts successfully
+- [ ] MCP client connects to the server
+- [ ] Client dynamically discovers HR tools
+- [ ] Employee information tool executes successfully
+- [ ] Leave balance is retrieved from SQLite
+- [ ] AI generates a natural-language response
+- [ ] Streamlit displays the result
+
+Once this works, extend the same architecture to leave submission, approval
+workflows, policy retrieval, and monitoring. For portfolio strength, keep the
+project reproducible and include architecture diagrams, MCP tool-execution
+screenshots, test results, and a detailed README.
+
+---
+
+## 18. Troubleshooting / FAQ
+
+| Symptom | Likely cause / fix |
+|---|---|
+| `ollama list` hangs or errors on first run | Ollama wasn't running; the command auto-starts the server and checks for updates — wait a few seconds, then retry |
+| Agent gets no/poor tool calls | The exact Qwen 2.5 tag may lack native tool calling — test the tag (Phase 5) and use the structured-output fallback adapter |
+| `ModuleNotFoundError` for `mcp`/`streamlit` | Virtualenv not activated or dependencies not installed — re-run `pip install -r requirements.txt` inside `.venv` |
+| Database file missing/locked | `DATABASE_PATH` points elsewhere, or a stale `*.db-journal` exists — check `.env`, delete the journal, re-seed (Phase 2) |
+| MCP server unavailable in UI | Server process not started — start it first; the client must fail gracefully, not crash (Sections 13/16) |
+| Policy answers look invented | Policy retrieval must cite documents and refuse unsupported claims (Module 4); check `POLICIES_DIR` and document content |
+
+---
+
+## 19. Glossary
+
+| Term | Meaning |
+|---|---|
+| MCP (Model Context Protocol) | Protocol between the AI application and external tools; exposes tools with names, descriptions, and input schemas |
+| MCP client / server | Client (in the agent app) discovers and invokes tools; server hosts the Python tool implementations |
+| Agent | Python orchestration layer: intent analysis, tool selection, argument preparation, response generation |
+| Ollama | Local LLM inference server (`localhost:11434`) serving Qwen 2.5 |
+| Tool calling | Model selecting a tool + arguments; if unsupported natively, replaced by a validated structured-output adapter |
+| Human-in-the-loop | Explicit user approval gate before any sensitive write operation executes |
+| RBAC | Role-based access control (employee / manager / HR administrator) |
+
+---
+
+## Appendix A — Master prompt for an AI coding agent
+
+> Copy the block below into an AI coding assistant (Cursor, Claude Code,
+> Windsurf, GitHub Copilot, …) as its initial project instruction. It is the
+> authoritative build specification; Sections 1–19 above are its human-readable
+> companion.
+
+```text
+MASTER PROJECT INSTRUCTION — AI-Powered Employee HR Assistant Using MCP
+
+1. Your Role
+Act as a Senior Python Developer, Agentic AI Engineer, MCP Architect, and
+Software Solution Architect. You are responsible for designing and implementing
+a complete, modular, maintainable AI-powered HR assistant. Do not generate the
+entire application in one attempt. Work incrementally through the development
+phases, validate each component, and maintain working code throughout.
+
+2. Project Objective
+Build an Agentic AI-powered Employee HR Assistant that allows employees to
+interact with HR systems using natural language. It must support: employee
+information retrieval; leave balance inquiries; leave request submission;
+leave history retrieval; leave request status checks; HR policy retrieval and
+question answering; manager and department information retrieval. The
+application must use MCP for communication between the AI agent and external
+business tools.
+
+3. Technology Stack
+Python; Ollama for locally hosted LLM inference; Qwen 2.5 as the language
+model; MCP Python SDK; Streamlit frontend; SQLite; pytest. Prefer official
+SDKs and documented APIs. Pin compatible dependency versions in
+requirements.txt.
+
+4. Architecture Requirements
+Implement independent components: Streamlit frontend; Python AI agent; Ollama
+LLM integration; MCP client; MCP server; employee management service; leave
+management service; HR policy retrieval service; database layer; human
+approval management; execution monitoring and logging. Maintain clear
+separation between presentation, orchestration, tool execution, business
+logic, and data access.
+
+5. MCP Requirements
+The MCP server must expose: get_employee_details, search_employees,
+get_manager_details, get_leave_balance, get_leave_history,
+submit_leave_request, cancel_leave_request, get_leave_request_status,
+search_hr_policies, get_policy_details. Every tool: name, description, input
+schema, parameter validation, business logic, structured output, error
+handling. The MCP client must: connect to the server; discover tools
+dynamically; retrieve descriptions/schemas; make definitions available to the
+agent; invoke selected tools; process structured responses; handle connection
+failures and execution errors. Do not hardcode the mapping of every user
+question to a specific tool.
+
+6. Agentic AI Requirements
+The agent must: receive natural-language questions; understand intent;
+identify whether external data/a tool is required; discover relevant MCP
+tools; select the appropriate tool; prepare valid arguments; invoke the tool;
+process the response; generate a natural-language answer. Support multi-turn
+conversations. Use Qwen 2.5 through Ollama — first verify the exact model
+variant and its tool-calling support; implement a structured-output fallback
+if necessary. The LLM must not directly access or modify the database.
+
+7. Human-in-the-Loop Requirements
+Human approval for all sensitive write operations. For leave requests:
+understand the request; retrieve authenticated employee identity; validate
+dates and leave type; check leave balance and policies; prepare a preview;
+ask for explicit approval; execute the MCP write operation only after
+approval; return the request ID and result. Approval must be verified
+server-side, tied to the exact payload, authenticated user, and a single-use
+state. The LLM must never approve its own tool calls.
+
+8. Database Requirements
+Tables: employees, departments, leave_balances, leave_requests, hr_policies,
+approvals, audit_logs. Fictional seed data for testing. Separate service and
+repository layers. Authentication and RBAC for employees, managers, and HR
+administrators. Employees must not access other employees' private
+information without authorization.
+
+9. Streamlit Requirements
+Screens: AI Chat Assistant; Employee Dashboard; Leave Management; Approval
+Center; Agent Execution Monitoring (query, detected intent, selected tool,
+redacted arguments, execution status, response summary, duration, approval
+status). Do not expose internal chain-of-thought reasoning.
+
+10. Logging and Error Handling
+Structured application logs. Handle: Ollama connection failures; MCP server
+connection failures; tool discovery failures; invalid tool arguments;
+database errors; authorization failures; model timeouts; unexpected LLM
+responses. Never silently ignore errors or report success when an operation
+failed.
+
+11. Testing Requirements
+pytest: unit tests for business services and MCP tools; MCP client
+integration tests; agent tool-selection tests; human approval workflow tests;
+database validation tests; end-to-end tests. Use isolated test databases and
+mock LLM responses where appropriate.
+
+12. Development Approach
+Follow this exact sequence: (1) environment setup and dependencies; (2)
+database design and sample data; (3) employee, leave and policy business
+services; (4) MCP server implementation; (5) MCP client and dynamic tool
+discovery; (6) Ollama and Qwen 2.5 integration; (7) agent orchestration and
+tool calling; (8) human-in-the-loop approval workflow; (9) Streamlit
+dashboard; (10) logging, monitoring and tracing; (11) unit, integration and
+end-to-end testing; (12) documentation and final validation.
+(Note: README.md consolidates this into 9 phases — see Section 15.)
+
+13. Rules for Development
+Do not put the entire application in one Python file. Follow clean code and
+modular architecture. Avoid unnecessary abstractions. Do not hardcode employee
+information in business logic. Never fabricate employee records or HR policy
+information. Never bypass authorization checks. Never execute sensitive write
+operations without approval. Keep configuration separate from code. Store
+secrets outside source code. Write tests alongside each module. Keep
+requirements.txt updated. Document every important architectural decision. Do
+not overwrite existing working code without understanding its dependencies.
+
+14. Execution Instructions
+Start by analyzing the requirements and creating: detailed technical
+architecture; project folder structure; database schema; MCP tool
+specifications; dependency list; phase-wise implementation plan. Do not
+immediately generate all application files. After the initial analysis, begin
+Phase 1. For each phase: explain what is being implemented; create the
+required files; explain each file's responsibility; run relevant tests; fix
+errors before proceeding; show execution commands; confirm expected output;
+update README.md; maintain a checklist of completed and pending tasks.
+
+Goal: a fully functional, locally runnable Agentic AI HR Assistant with MCP
+integration, dynamic tool discovery, controlled tool execution, human approval
+and monitoring.
+```
+
+---
+
+## Appendix B — Example conversations
+
+| User asks | Expected behaviour |
+|---|---|
+| "How many casual leaves do I have?" | `get_leave_balance` → *"You currently have 8 Casual Leave days available (12 total, 4 used)."* |
+| "Apply for leave from January 5 to January 7" | Validate → approval preview → on Approve: `submit_leave_request` → returns request ID; on Reject: nothing submitted |
+| "Show me the maternity leave policy" | `search_hr_policies` / `get_policy_details` → policy text with source reference |
+| "Who is the manager of employee EMP102?" | `get_manager_details` → manager profile (subject to authorization) |
+| "What is the work-from-home policy?" | Policy search → cited answer |
+| "Show my previous leave requests" | `get_leave_history` → request list |
+| (Unknown / unsupported question) | Honest no-match response — no fabricated information |
+
+---
+
+*End of technical documentation. See [`README.md`](../readme.md) for the
+concise overview and setup steps.*
