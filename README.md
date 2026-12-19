@@ -61,7 +61,7 @@ Exposed by the MCP server (see technical documentation for contracts/schemas):
 Built bottom-up, one verified phase at a time:
 
 1. ~~**Phase 1 — Environment setup**~~ ✅ done: Python venv, dependencies, project structure
-2. **Phase 2 — Database & business services** (SQLite schema, seed data, services, unit tests)
+2. ~~**Phase 2 — Database & business services**~~ ✅ done: SQLite schema, fictional seed data, employee/leave/policy services with RBAC, 46 unit tests
 3. **Phase 3 — MCP server** (10 HR tools, tested independently)
 4. **Phase 4 — MCP client** (dynamic tool discovery/execution)
 5. **Phase 5 — Agent + Ollama/Qwen** (tool selection/calling; exact model tag tested first)
@@ -70,7 +70,7 @@ Built bottom-up, one verified phase at a time:
 8. **Phase 8 — Testing & validation**
 9. **Phase 9 — Documentation & finalization**
 
-## Getting started (Phase 1 — current status)
+## Getting started (Phase 2 — current status)
 
 **Prerequisites:** Python 3.10+, [Ollama](https://ollama.com) installed.
 
@@ -87,6 +87,12 @@ Copy-Item .env.example .env
 
 # 4. Verify the environment
 .\.venv\Scripts\python.exe -c "import streamlit, mcp, httpx, pytest, sqlite3; print('Environment OK')"
+
+# 5. Create + seed the local SQLite database (fictional data; --force re-seeds)
+.\.venv\Scripts\python.exe -m database.seed_data --force
+
+# 6. Run the Phase 2 unit tests
+.\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
 **LLM model:** a Qwen 2.5 model must be available in Ollama before Phase 5, e.g.:

@@ -10,12 +10,13 @@
 > separate reference to consult for *how it works, why it is designed that way,
 > and what is planned next*. Keep both updated together.
 >
-> **Current status (2026-12-20):** Phase 1 — Environment setup — is complete.
-> The folders under `agent/`, `config/`, `database/`, `mcp_client/`,
-> `mcp_server/`, `services/`, `approvals/`, `monitoring/`, `policies/`, and
-> `tests/` currently contain only `.gitkeep` placeholders. Everything beyond
-> Phase 1 described below is the **approved design / target implementation**,
-> not yet-built code. Sections are marked accordingly.
+> **Current status (2026-12-20):** Phases 1–2 are complete — environment,
+> SQLite schema + fictional seed data (`data/hr.db`), employee/leave/policy
+> services with RBAC, sample policy documents, and 46 passing unit tests.
+> The folders under `agent/`, `mcp_client/`, `mcp_server/`, `approvals/`, and
+> `monitoring/` still contain only `.gitkeep` placeholders. Everything from
+> Phase 3 onward described below is the **approved design / target
+> implementation**, not yet-built code. Sections are marked accordingly.
 
 ---
 
@@ -162,7 +163,7 @@ will be created in the phase shown in [Section 15](#15-development-roadmap).
 ```text
 app.py                  # Streamlit entry point (Phase 7) — planned
 config/
-├── settings.py         # (planned Phase 2) env-based settings
+├── settings.py         # env-based settings: DATABASE_PATH, POLICIES_DIR (Phase 2) ✅
 └── model_config.py     # (planned Phase 5) Ollama/model configuration
 agent/
 ├── hr_agent.py         # (planned Phase 5) orchestration
@@ -180,16 +181,17 @@ mcp_server/
 ├── leave_tools.py      # (planned Phase 3)
 ├── policy_tools.py     # (planned Phase 3)
 └── approval_tools.py   # (planned Phase 3/6)
-services/
-├── employee_service.py # (planned Phase 2)
-├── leave_service.py    # (planned Phase 2)
-└── policy_service.py   # (planned Phase 2)
-database/
-├── connection.py       # (planned Phase 2)
-├── models.py           # (planned Phase 2)
-├── schema.sql          # (planned Phase 2)
-└── seed_data.py        # (planned Phase 2) fictional sample data
-policies/               # HR policy documents (markdown) — planned Phase 2
+services/               # ✅ Phase 2 — RBAC enforced via Actor (session identity)
+├── employee_service.py # get/search/manager details
+├── leave_service.py    # balance/history/submit(PENDING)/cancel/decide
+├── policy_service.py   # keyword search + details over policies/
+└── errors.py           # NotFound / PermissionDenied / Validation errors
+database/               # ✅ Phase 2
+├── connection.py       # SQLite connections (FK on), init_db
+├── models.py           # dataclasses: Employee, LeaveBalance, LeaveRequest, Actor...
+├── schema.sql          # 7 tables (Section 11)
+└── seed_data.py        # fictional data; python -m database.seed_data [--force]
+policies/               # HR policy documents (markdown) ✅ Phase 2
 ├── leave_policy.md
 ├── work_from_home_policy.md
 └── employee_handbook.md
@@ -198,13 +200,17 @@ approvals/
 monitoring/
 ├── execution_logger.py # (planned Phase 8/9 in README roadmap)
 └── trace_manager.py    # (planned)
-tests/
-├── test_employee_tools.py
-├── test_leave_tools.py
-├── test_policy_tools.py
-├── test_mcp_client.py
-├── test_agent.py
-└── test_end_to_end.py  # (all planned with their phases)
+tests/                  # ✅ Phase 2: service/db unit tests (46 passing)
+├── test_database.py        # schema, seed idempotency, FK enforcement
+├── test_employee_service.py
+├── test_leave_service.py
+├── test_policy_service.py
+├── test_employee_tools.py  # (planned Phase 3)
+├── test_leave_tools.py     # (planned Phase 3)
+├── test_policy_tools.py    # (planned Phase 3)
+├── test_mcp_client.py      # (planned Phase 4)
+├── test_agent.py           # (planned Phase 5)
+└── test_end_to_end.py      # (planned Phase 8)
 data/                   # local SQLite database (gitignored)
 docs/
 └── TECHNICAL_DOCUMENTATION.md   # this file
@@ -399,8 +405,9 @@ actions. Rejecting an approval means **no** leave submission occurs.
 
 ## 11. Database design and access control
 
-*(Planned — Phase 2.)* SQLite initially, to avoid infrastructure complexity.
-Use fictional employee records for development.
+*(Implemented — Phase 2: `database/schema.sql`, `database/connection.py`,
+`database/models.py`, `database/seed_data.py`.)* SQLite initially, to avoid
+infrastructure complexity. Use fictional employee records for development.
 
 | Table | Important fields |
 |---|---|
@@ -491,7 +498,7 @@ business-logic problem.
 | Phase | Scope | Status |
 |---|---|---|
 | 1 — Environment setup | Python venv, dependencies (`requirements.txt`), project structure, `.env.example` | ✅ Done |
-| 2 — Database & business services | SQLite schema, seed data, employee/leave/policy services, unit tests | Planned |
+| 2 — Database & business services | SQLite schema, seed data, employee/leave/policy services, unit tests | ✅ Done (`config/settings.py`, `database/`, `services/`, `policies/*.md`, 46 tests) |
 | 3 — MCP server | 10 HR tools, schemas + validation, tested independently | Planned |
 | 4 — MCP client | Dynamic tool discovery and execution over an MCP-supported transport | Planned |
 | 5 — Agent + Ollama/Qwen | Orchestration, tool selection/calling (exact model tag tested first), multi-turn conversation, error handling | Planned |
@@ -508,9 +515,11 @@ business-logic problem.
 
 ## 16. Testing scenarios
 
-*(Planned — written alongside each module from Phase 2 onward; full suite in
-Phase 8.)* Use isolated test databases and mock LLM responses where
-appropriate.
+*(Phase 2 unit tests implemented — `tests/test_database.py`,
+`test_employee_service.py`, `test_leave_service.py`, `test_policy_service.py`,
+46 passing; MCP/agent/end-to-end suites arrive with Phases 3–8.)* Use
+isolated test databases (per-test temp SQLite file) and mock LLM responses
+where appropriate.
 
 | Test scenario | Expected result |
 |---|---|
@@ -535,8 +544,13 @@ tool-selection and approval-workflow tests), `test_end_to_end.py`.
 
 ## 17. Current status and first milestone
 
-**Today:** Phase 1 complete — venv, pinned dependencies, directory skeleton
-(`.gitkeep` placeholders), `.env.example`, and this documentation.
+**Today:** Phases 1–2 complete — venv, pinned dependencies, directory
+skeleton, `.env.example`; SQLite schema (7 tables) with fictional seed data
+(5 employees, 3 departments, 15 leave balances, 3 leave requests, 3 policies
+in `data/hr.db`); `EmployeeService` / `LeaveService` / `PolicyService` with
+RBAC enforced via an `Actor` (authenticated session identity); sample policy
+documents in `policies/`; 46 unit tests passing (`python -m pytest tests -q`).
+Re-seed anytime with `python -m database.seed_data --force`.
 
 **Milestone 1 target outcome** (before advanced features):
 
