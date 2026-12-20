@@ -221,6 +221,8 @@ class SyncMCPClient:
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result()
 
     def discover_tools(self, refresh: bool = False) -> ToolRegistry:
+        if self._loop is None:  # avoids creating an un-awaited coroutine
+            raise MCPConnectionError("SyncMCPClient is not connected.")
         return self._run(self._client.discover_tools(refresh=refresh))
 
     @property
@@ -228,6 +230,8 @@ class SyncMCPClient:
         return self.discover_tools().names
 
     def call_tool(self, name: str, arguments: dict | None = None) -> ToolResult:
+        if self._loop is None:  # avoids creating an un-awaited coroutine
+            raise MCPConnectionError("SyncMCPClient is not connected.")
         return self._run(self._client.call_tool(name, arguments))
 
 

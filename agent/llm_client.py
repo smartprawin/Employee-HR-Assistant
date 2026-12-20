@@ -78,6 +78,17 @@ class OllamaClient:
         except Exception:
             return False
 
+    def warm_up(self) -> bool:
+        """Load the model into memory now (with keep_alive) so the first real
+        question doesn't pay the cold-load cost mid-request. Non-fatal:
+        returns False if Ollama is unreachable (chat() will report it later).
+        """
+        try:
+            self.chat([{"role": "user", "content": "hi"}])
+            return True
+        except LLMError:
+            return False
+
     def chat(
         self,
         messages: list[dict],
@@ -90,7 +101,11 @@ class OllamaClient:
             "model": self.config.model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": self.config.temperature},
+            "keep_alive": self.config.keep_alive,
+            "options": {
+                "temperature": self.config.temperature,
+                "num_predict": self.config.max_output_tokens,
+            },
         }
         if tools:
             payload["tools"] = tools

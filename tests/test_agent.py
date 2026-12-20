@@ -372,6 +372,9 @@ def test_llm_client_parses_native_tool_calls():
         payload = json.loads(request.content)
         assert payload["model"] == "test-model"
         assert payload["tools"]
+        # Phase 7 timeout fix: model stays loaded, output capped.
+        assert payload["keep_alive"] == "24h"
+        assert payload["options"]["num_predict"] == 512
         return httpx.Response(200, json={"message": {
             "content": "",
             "tool_calls": [{"function": {"name": "get_leave_balance",
@@ -402,6 +405,22 @@ def test_llm_client_health():
     def boom(request):
         raise httpx.ConnectError("refused", request=request)
     assert _ollama_client(boom).health() is False
+
+
+def test_llm_client_warm_up():
+    ok = _ollama_client(lambda req: httpx.Response(200, json={"message": {"content": "hi"}}))
+    assert ok.warm_up() is True
+
+    def boom(request):
+        raise httpx.ConnectError("refused", request=request)
+    assert _ollama_client(boom).warm_up() is False
+
+
+def test_model_config_defaults_avoid_cold_timeouts():
+    cfg = OllamaConfig()
+    assert cfg.timeout_seconds == 300.0
+    assert cfg.keep_alive == "24h"
+    assert cfg.max_output_tokens == 512
 
 
 def test_model_config_from_env(monkeypatch):

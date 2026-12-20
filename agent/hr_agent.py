@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from dataclasses import dataclass
 
 from agent.conversation_manager import ConversationManager
@@ -85,13 +86,18 @@ class HRAgent:
         conversation: ConversationManager | None = None,
         allow_writes: bool = False,
         approval_manager: ApprovalManager | None = None,
+        execution_logger=None,
     ):
         self.llm = llm
         self.tool_caller = tool_caller
         self.actor = actor
-        self.conversation = conversation or ConversationManager()
+        # NOTE: `is not None` checks, not `or` — ConversationManager and
+        # ApprovalManager define __len__, so empty instances are falsy and
+        # would be silently replaced (Phase 8 e2e caught this).
+        self.conversation = conversation if conversation is not None else ConversationManager()
         self.allow_writes = allow_writes
-        self.approval_manager = approval_manager or ApprovalManager()
+        self.approval_manager = approval_manager if approval_manager is not None else ApprovalManager()
+        self.execution_logger = execution_logger  # monitoring.ExecutionLogger | None
         self.selector = ToolSelector(llm)
         self._registry: ToolRegistry | None = None
 
@@ -115,6 +121,14 @@ class HRAgent:
     def __enter__(self) -> "HRAgent":
         if hasattr(self.tool_caller, "__enter__"):
             self.tool_caller.__enter__()
+        # Pre-load the model so the first question doesn't hit a cold-load
+        # timeout (Phase 7 live issue). Best-effort only.
+        warm_up = getattr(self.llm, "warm_up", None)
+        if callable(warm_up):
+            try:
+                warm_up()
+            except Exception:
+                pass
         return self
 
     def __exit__(self, *exc) -> None:
@@ -156,7 +170,42 @@ class HRAgent:
 
     # -- main entry point ---------------------------------------------------
 
+    def _log_execution(self, action: str, query, resp: AgentResponse | None,
+                       duration_ms: float, error: Exception | None = None) -> None:
+        """Best-effort structured log (Phase 8); never breaks the request."""
+        if self.execution_logger is None:
+            return
+        detail = None
+        if resp is not None:
+            detail = {
+                "selection_source": resp.selection_source,
+                "tool_error_type": resp.tool_result.error_type if resp.tool_result else None,
+                "approval_status": resp.status,
+            }
+        elif error is not None:
+            detail = {"exception_type": type(error).__name__, "error": str(error)}
+        self.execution_logger.log({
+            "actor": self.actor.employee_id,
+            "action": action,
+            "query": (query or "")[:200] or None,
+            "tool": resp.tool_used if resp else None,
+            "success": resp.success if resp else False,
+            "status": resp.status if resp else "failed",
+            "duration_ms": round(duration_ms),
+            "detail": detail,
+        })
+
     def ask(self, query: str) -> AgentResponse:
+        start = time.monotonic()
+        try:
+            resp = self._ask_impl(query)
+        except Exception as exc:
+            self._log_execution("chat", query, None, (time.monotonic() - start) * 1000, error=exc)
+            raise
+        self._log_execution("chat", query, resp, (time.monotonic() - start) * 1000)
+        return resp
+
+    def _ask_impl(self, query: str) -> AgentResponse:
         query = (query or "").strip()
         if not query:
             return AgentResponse(answer="Please ask a question.", success=False)
@@ -287,7 +336,9 @@ class HRAgent:
                 employee_id=self.actor.employee_id, employee_role=self.actor.role)},
             *self.conversation.history_messages(),
         ]
-        return self._execute_and_answer(req.tool_name, dict(req.arguments), "approved", messages)
+        resp = self._execute_and_answer(req.tool_name, dict(req.arguments), "approved", messages)
+        self._log_execution("approve", None, resp, 0)
+        return resp
 
     def reject_approval(self, token: str) -> AgentResponse:
         """Human rejection by the session actor; guarantees no execution."""
@@ -300,10 +351,12 @@ class HRAgent:
             "No leave request was submitted or changed."
         )
         self.conversation.add_assistant(answer)
-        return AgentResponse(
+        resp = AgentResponse(
             answer=answer, success=False, status="rejected",
             approval_token=token, tool_used=req.tool_name,
         )
+        self._log_execution("reject", None, resp, 0)
+        return resp
 
 
 def main(argv: list[str] | None = None) -> int:

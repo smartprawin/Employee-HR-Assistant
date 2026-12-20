@@ -7,3 +7,4 @@ venv/
 *.db
 *.db-journal
 .streamlit/secrets.toml
+logs/

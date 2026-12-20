@@ -9,19 +9,24 @@
 > overview (what it is + how to get started). This document is the single,
 > separate reference to consult for *how it works, why it is designed that way,
 > and what is planned next*. Keep both updated together.
+> Runnable demos with real output: [`EXAMPLES.md`](EXAMPLES.md) + [`../examples/`](../examples/).
 >
-> **Current status (2026-12-20):** Phases 1–6 are complete — environment,
+> **Current status (2026-12-20):** Phases 1–9 are complete — environment,
 > SQLite schema + fictional seed data (`data/hr.db`), employee/leave/policy
 > services with RBAC, sample policy documents, the MCP server exposing all
 > 10 HR tools, the MCP client with dynamic discovery/execution, the agent
 > (Ollama/Qwen) with validated dynamic tool selection + multi-turn
-> conversation, and human-in-the-loop approval for write operations.
-> 132 passing tests (46 service/db + 32 MCP tool/server + 16 MCP client +
-> 25 agent + 13 approvals), plus live smoke tests against real Ollama.
-> The `monitoring/` folder still contains only a `.gitkeep` placeholder.
-> Everything from Phase 7 onward described below is the **approved
-> design / target implementation**, not yet-built code. Sections are
-> marked accordingly.
+> conversation, human-in-the-loop approval for write operations, the
+> Streamlit UI (chat, dashboard, approval center, monitoring), the
+> testing/validation suite with persistent structured logging, and
+> documentation/finalization (runnable `examples/` + `docs/EXAMPLES.md`
+> with real captured output).
+> 160 passing tests (46 service/db + 32 MCP tool/server + 16 MCP client +
+> 25 agent + 13 approvals + 8 UI + 7 monitoring + 11 end-to-end), plus
+> live smoke tests against real Ollama and a headless Streamlit launch
+> check. All roadmap phases are done; remaining items are future
+> enhancements only (real authentication, persisted approvals, GPU
+> inference tuning) — see Section 17.
 
 ---
 
@@ -166,7 +171,7 @@ Actual layout in this repository today (Phase 1). Files marked *(planned)*
 will be created in the phase shown in [Section 15](#15-development-roadmap).
 
 ```text
-app.py                  # Streamlit entry point (Phase 7) — planned
+app.py                  # ✅ Phase 7 — Streamlit UI: chat/dashboard/approvals/monitoring
 config/
 ├── settings.py         # env-based settings: DATABASE_PATH, POLICIES_DIR (Phase 2) ✅
 └── model_config.py     # ✅ Phase 5 — Ollama config from env (model tag tested, see §9)
@@ -204,10 +209,11 @@ policies/               # HR policy documents (markdown) ✅ Phase 2
 └── employee_handbook.md
 approvals/              # ✅ Phase 6
 └── approval_manager.py # payload-bound, owner-only, single-use, expiring approvals
-monitoring/
-├── execution_logger.py # (planned Phase 8/9 in README roadmap)
-└── trace_manager.py    # (planned)
-tests/                  # ✅ Phase 2–6: service/db + MCP + agent + approval tests (132 passing)
+monitoring/             # ✅ Phase 8
+├── execution_logger.py # persistent JSONL logger (logs/executions.jsonl, gitignored)
+├── trace_manager.py    # in-memory bounded trace ring + stats/context manager
+└── redaction.py        # shared sensitive-value redaction (logger/UI/agents)
+tests/                  # ✅ Phase 2–8: service/db + MCP + agent + approval + UI + monitoring/e2e tests (160 passing)
 ├── test_database.py        # schema, seed idempotency, FK enforcement
 ├── test_employee_service.py
 ├── test_leave_service.py
@@ -218,11 +224,17 @@ tests/                  # ✅ Phase 2–6: service/db + MCP + agent + approval t
 ├── test_mcp_server.py      # Phase 3: registry (exactly 10 tools), annotations, actor config
 ├── test_mcp_client.py      # Phase 4: discovery/execution/errors/lifecycle + real stdio integration
 ├── test_approvals.py       # Phase 6: ownership, payload binding/tamper, single-use, expiry, reject-terminal
-├── test_agent.py           # Phase 5: selector cascade, identity pinning, write gate, mocked-LLM agent, conversation
-└── test_end_to_end.py      # (planned Phase 8)
+├── test_ui.py              # Phase 7: helpers/redaction + AppTest smoke (chat/approvals/monitoring/dashboard)
+├── test_monitoring.py      # Phase 8: execution logger JSONL/redaction-on-disk, trace manager
+└── test_end_to_end.py      # Phase 8: real-stack e2e (approval DB writes, cross-actor theft denial, RBAC, edge cases)
+examples/               # ✅ Phase 9 — runnable demos
+├── mcp_client_demo.py  # direct MCP client, no LLM
+└── agent_demo.py       # agent Q&A + approval-gated write (needs Ollama)
+logs/                   # execution logs (gitignored, created at runtime)
 data/                   # local SQLite database (gitignored)
 docs/
-└── TECHNICAL_DOCUMENTATION.md   # this file
+├── TECHNICAL_DOCUMENTATION.md   # this file
+└── EXAMPLES.md                  # real run transcripts (Phase 9)
 requirements.txt
 .env.example            # copy to .env; never commit .env
 .gitignore
@@ -514,7 +526,7 @@ hardcode employee information in business logic.
 
 ## 12. Streamlit screens
 
-*(Planned — Phase 7.)* Four main screens:
+*(Implemented — Phase 7: `app.py`.)* Four main screens:
 
 1. **AI Chat** — Employee conversations and HR queries.
 2. **Employee Dashboard** — Profile, leave balances, request history. (The
@@ -524,11 +536,26 @@ hardcode employee information in business logic.
 4. **Agent Monitoring** — MCP tools, execution traces, error logs (see
    [Section 13](#13-monitoring-logging-and-error-handling)).
 
+**Phase 7 implementation notes:** the `HRAgent` + `SyncMCPClient` pair is
+held in `st.session_state` and connects lazily (MCP subprocess starts on
+first chat/dashboard use, not at page load). The sidebar actor picker is a
+local-demo login: switching actor rebuilds agent **and** server env from
+one `Settings` (via `dataclasses.replace`), keeping agent identity pinning
+and server RBAC consistent, and clears per-actor conversation/traces/
+pending approvals. Employee list loading discovers actors dynamically via
+`search_employees` rather than hardcoding records. Approval Center buttons
+call the real Phase 6 `approve_approval`/`reject_approval`; results are
+also appended to chat history. Monitoring records operational traces
+(query, tool, status, duration, redacted detail — tokens/emails masked) at
+the UI layer; the persistent execution logger remains Phase 8. Run with
+`streamlit run app.py`.
+
 ---
 
 ## 13. Monitoring, logging, and error handling
 
-*(Planned — Phase 6/8–9.)* The monitoring screen tracks, per interaction:
+*(Implemented — Phase 7 UI traces + Phase 8 persistent logger:
+`monitoring/`.)* The monitoring screen tracks, per interaction:
 
 - User query and detected intent
 - Selected MCP tool and its input arguments (**sensitive values redacted**)
@@ -542,6 +569,24 @@ Handle explicitly (with structured logs): Ollama connection failures, MCP
 server connection failures, tool-discovery failures, invalid tool arguments,
 database errors, authorization failures, model timeouts, and unexpected LLM
 responses.
+
+**Phase 8 implementation notes:** `ExecutionLogger` appends redacted JSONL
+records (timestamp, actor, action, query, tool, status, success, duration,
+detail) to `logs/executions.jsonl` (path overridable via
+`EXECUTION_LOG_PATH`); logging is best-effort (returns `False`, never
+raises) and tolerates torn final lines on read. `TraceManager` keeps a
+bounded in-memory ring with filter/stats for live views. The agent logs
+chat/approve/reject when a logger is attached (the UI attaches one per
+session; dashboard actions are file-logged by the UI layer), and the
+Monitoring screen gains a persistent-log explorer. One shared
+`redact_mapping` (`monitoring/redaction.py`) now backs logger, traces,
+and UI. End-to-end tests (`tests/test_end_to_end.py`) run the real stack
+(spawned MCP server + sync client + agent + approvals, scripted LLM)
+against an isolated DB — including DB-row verification for the approval
+flow, cross-actor approval-theft denial, identity pinning vs server RBAC,
+invalid-argument executor rejection, unknown-policy honesty, and
+graceful unavailable-server handling. Live Ollama end-to-end remains a
+manual smoke step (documented per phase) to keep CI fast/offline.
 
 ---
 
@@ -578,9 +623,9 @@ business-logic problem.
 | 4 — MCP client | Dynamic tool discovery and execution over an MCP-supported transport | ✅ Done (`mcp_client/`, stdio; `ToolRegistry` + validating executor, async + sync facades, 16 tests incl. real-server integration) |
 | 5 — Agent + Ollama/Qwen | Orchestration, tool selection/calling (exact model tag tested first), multi-turn conversation, error handling | ✅ Done (`agent/` + `config/model_config.py`; tag behavior verified live — coder needs adapters, llama3.2 native; 25 tests + live smoke) |
 | 6 — Human-in-the-loop approval | Approval preview, payload-bound single-use approval state, execute writes only after approval | ✅ Done (`approvals/ApprovalManager` + agent pending/approve/reject flow, 13 tests + live smoke; UI buttons in Phase 7) |
-| 7 — Streamlit UI | Chat, dashboard, approval center, monitoring | Planned |
-| 8 — Testing & validation | Unit, MCP integration, tool-selection, end-to-end, authorization/security, edge-case tests | Planned |
-| 9 — Documentation & finalization | Architecture docs, setup, tool contracts, screenshots/examples, GitHub-ready repo | Planned (this file is part of it) |
+| 7 — Streamlit UI | Chat, dashboard, approval center, monitoring | ✅ Done (`app.py`; session actor picker, lazy MCP connect, real Approve/Reject, redacted traces; 8 tests incl. AppTest + headless launch verified) |
+| 8 — Testing & validation | Unit, MCP integration, tool-selection, end-to-end, authorization/security, edge-case tests | ✅ Done (`monitoring/` logger+traces+redaction, `test_end_to_end.py` real-stack suite + `test_monitoring.py`; 160 tests total, live logging smoke verified) |
+| 9 — Documentation & finalization | Architecture docs, setup, tool contracts, screenshots/examples, GitHub-ready repo | ✅ Done (`examples/` demos + `docs/EXAMPLES.md` real transcripts, endpoints/troubleshooting in README + §18, consistency sweep) |
 
 > What you should learn at each stage: Python architecture → SQLite/SQL → MCP
 > fundamentals → MCP client communication → Ollama/Qwen → agentic tool
@@ -594,7 +639,8 @@ business-logic problem.
 `test_employee_service.py`, `test_leave_service.py`, `test_policy_service.py`,
 `test_employee_tools.py`, `test_leave_tools.py`, `test_policy_tools.py`,
 `test_mcp_server.py`, `test_mcp_client.py`, `test_agent.py`,
-`test_approvals.py`; 132 passing. End-to-end suite arrives with Phase 8.)* Use
+`test_approvals.py`, `test_ui.py`, `test_monitoring.py`,
+`test_end_to_end.py`; 160 passing.)* Use
 isolated test databases (per-test temp SQLite file) and mock LLM responses
 where appropriate. MCP tools are tested in-process via FastMCP
 `call_tool`/`list_tools` against the isolated DB with an injected actor;
@@ -618,15 +664,18 @@ manually, not in pytest, to keep the suite fast/offline).
 | MCP server unavailable | Graceful error |
 | Invalid tool arguments | Validation error |
 
-Test suites (planned): `test_employee_tools.py`, `test_leave_tools.py`,
-`test_policy_tools.py`, `test_mcp_client.py`, `test_agent.py` (incl.
-tool-selection and approval-workflow tests), `test_end_to_end.py`.
+Test suites (all implemented): `test_database.py`, `test_employee_service.py`,
+`test_leave_service.py`, `test_policy_service.py`, `test_employee_tools.py`,
+`test_leave_tools.py`, `test_policy_tools.py`, `test_mcp_server.py`,
+`test_mcp_client.py`, `test_agent.py` (incl. tool-selection and
+approval-workflow tests), `test_approvals.py`, `test_ui.py`,
+`test_monitoring.py`, `test_end_to_end.py` — 160 tests total.
 
 ---
 
 ## 17. Current status and first milestone
 
-**Today:** Phases 1–6 complete — venv, pinned dependencies, directory
+**Today:** Phases 1–9 complete — venv, pinned dependencies, directory
 skeleton, `.env.example`; SQLite schema (7 tables) with fictional seed data
 (5 employees, 3 departments, 15 leave balances, 3 leave requests, 3 policies
 in `data/hr.db`); `EmployeeService` / `LeaveService` / `PolicyService` with
@@ -635,9 +684,17 @@ documents in `policies/`; MCP server exposing 10 HR tools (Phase 3); MCP
 client with dynamic discovery/execution over stdio (Phase 4); agent with
 Ollama/Qwen tool selection (validated cascade), identity pinning, and
 multi-turn conversation (Phase 5); human-in-the-loop approval for writes
-(payload-bound single-use tokens, Phase 6); 132 tests passing
+(payload-bound single-use tokens, Phase 6); Streamlit UI with chat,
+dashboard, approval center, and monitoring (Phase 7); persistent
+structured execution logging + end-to-end/security validation suite
+(Phase 8); documentation/finalization with runnable examples and real
+run transcripts (Phase 9); 160 tests passing
 (`python -m pytest tests -q`).
 Re-seed anytime with `python -m database.seed_data --force`.
+
+**Future enhancements (post-roadmap):** real user authentication for the
+UI session actor, persisting approvals/logging beyond one process, GPU
+inference tuning, and screenshots captured from a browser session.
 
 **Milestone 1 target outcome** (before advanced features):
 
@@ -648,7 +705,7 @@ Re-seed anytime with `python -m database.seed_data --force`.
 - [x] Employee information tool executes successfully (Phase 3/4 tests)
 - [x] Leave balance is retrieved from SQLite (via MCP tool, Phase 3/4 tests)
 - [x] AI generates a natural-language response (Phase 5 live smoke: balance/policy Q&A via tools)
-- [ ] Streamlit displays the result
+- [x] Streamlit displays the result (Phase 7 `app.py`, headless-verified)
 
 Once this works, extend the same architecture to leave submission, approval
 workflows, policy retrieval, and monitoring. For portfolio strength, keep the
@@ -666,6 +723,9 @@ screenshots, test results, and a detailed README.
 | `ModuleNotFoundError` for `mcp`/`streamlit` | Virtualenv not activated or dependencies not installed — re-run `pip install -r requirements.txt` inside `.venv` |
 | Database file missing/locked | `DATABASE_PATH` points elsewhere, or a stale `*.db-journal` exists — check `.env`, delete the journal, re-seed (Phase 2) |
 | MCP server unavailable in UI | Server process not started — start it first; the client must fail gracefully, not crash (Sections 13/16) |
+| Browser: "can't connect to localhost:8501" | Streamlit isn't running (the Phase 7 headless verification server was stopped). Run `python -m streamlit run app.py`, wait for "You can now view your Streamlit app", then open http://localhost:8501; verify with `GET /_stcore/health` |
+| Ollama request timed out (120s/300s) | Cold model load after idle (default 5-min unload) + CPU inference of a 7B model. Defaults now: `OLLAMA_TIMEOUT_SECONDS=300`, `OLLAMA_KEEP_ALIVE=24h`, `OLLAMA_MAX_OUTPUT_TOKENS=512`, plus agent warm-up on connect. First question after a restart can still take ~30–60s — retry |
+| First `ollama` CLI command takes ~10–20s with red log lines | Normal first-run: the CLI auto-starts the server, cleans up any prior process, and checks for updates; PowerShell echoes stderr as errors (harmless). The app uses the HTTP API (`/api/chat`), not the CLI |
 | Policy answers look invented | Policy retrieval must cite documents and refuse unsupported claims (Module 4); check `POLICIES_DIR` and document content |
 
 ---
