@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sqlite3
 from pathlib import Path
 
@@ -37,6 +39,31 @@ def leave(conn) -> LeaveService:
 @pytest.fixture()
 def policies(conn) -> PolicyService:
     return PolicyService(conn, ROOT_DIR / "policies")
+
+
+# --- Phase 3 MCP helpers -------------------------------------------------
+
+def build_mcp(conn, actor):
+    """Create an MCP server bound to the test DB/actor (Phase 3)."""
+    from mcp_server.server import create_server
+
+    return create_server(conn=conn, actor=actor)
+
+
+def call_tool(server, name: str, args: dict) -> dict:
+    """Call an MCP tool in-process and return its structured result dict."""
+    async def _call():
+        result = await server.call_tool(name, args)
+        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
+            return result[1]
+        content = result[0] if isinstance(result, (list, tuple)) else result
+        return json.loads(content[0].text)
+
+    return asyncio.run(_call())
+
+
+def list_tools(server) -> list:
+    return asyncio.run(server.list_tools())
 
 
 # Actors derived from the seed data:

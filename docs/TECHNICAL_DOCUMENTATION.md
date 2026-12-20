@@ -10,13 +10,18 @@
 > separate reference to consult for *how it works, why it is designed that way,
 > and what is planned next*. Keep both updated together.
 >
-> **Current status (2026-12-20):** Phases 1–2 are complete — environment,
+> **Current status (2026-12-20):** Phases 1–6 are complete — environment,
 > SQLite schema + fictional seed data (`data/hr.db`), employee/leave/policy
-> services with RBAC, sample policy documents, and 46 passing unit tests.
-> The folders under `agent/`, `mcp_client/`, `mcp_server/`, `approvals/`, and
-> `monitoring/` still contain only `.gitkeep` placeholders. Everything from
-> Phase 3 onward described below is the **approved design / target
-> implementation**, not yet-built code. Sections are marked accordingly.
+> services with RBAC, sample policy documents, the MCP server exposing all
+> 10 HR tools, the MCP client with dynamic discovery/execution, the agent
+> (Ollama/Qwen) with validated dynamic tool selection + multi-turn
+> conversation, and human-in-the-loop approval for write operations.
+> 132 passing tests (46 service/db + 32 MCP tool/server + 16 MCP client +
+> 25 agent + 13 approvals), plus live smoke tests against real Ollama.
+> The `monitoring/` folder still contains only a `.gitkeep` placeholder.
+> Everything from Phase 7 onward described below is the **approved
+> design / target implementation**, not yet-built code. Sections are
+> marked accordingly.
 
 ---
 
@@ -164,23 +169,25 @@ will be created in the phase shown in [Section 15](#15-development-roadmap).
 app.py                  # Streamlit entry point (Phase 7) — planned
 config/
 ├── settings.py         # env-based settings: DATABASE_PATH, POLICIES_DIR (Phase 2) ✅
-└── model_config.py     # (planned Phase 5) Ollama/model configuration
-agent/
-├── hr_agent.py         # (planned Phase 5) orchestration
-├── llm_client.py       # (planned Phase 5) Ollama client
-├── prompt_templates.py # (planned Phase 5)
-├── tool_selector.py    # (planned Phase 5) tool selection / fallback adapter
-└── conversation_manager.py  # (planned Phase 5) multi-turn context
-mcp_client/
-├── client.py           # (planned Phase 4) MCP connection/session
-├── tool_discovery.py   # (planned Phase 4) dynamic discovery
-└── tool_executor.py    # (planned Phase 4) invocation + error handling
-mcp_server/
-├── server.py           # (planned Phase 3) MCP server bootstrap
-├── employee_tools.py   # (planned Phase 3)
-├── leave_tools.py      # (planned Phase 3)
-├── policy_tools.py     # (planned Phase 3)
-└── approval_tools.py   # (planned Phase 3/6)
+└── model_config.py     # ✅ Phase 5 — Ollama config from env (model tag tested, see §9)
+agent/                  # ✅ Phase 5
+├── hr_agent.py         # orchestration: select → pin identity → execute → answer
+├── llm_client.py       # Ollama /api/chat client (native tools + JSON mode)
+├── prompt_templates.py # system prompt, adapter prompt, tool-result message
+├── tool_selector.py    # validated cascade: native → content-JSON → structured adapter
+└── conversation_manager.py  # multi-turn history (tool turns internal only)
+mcp_client/             # ✅ Phase 4 — stdio client, dynamic discovery/execution
+├── client.py           # HRMCPClient (async) + SyncMCPClient (background-loop facade)
+├── tool_discovery.py   # DiscoveredTool/ToolRegistry built from server list_tools
+├── tool_executor.py    # schema validation, invocation, ToolResult normalization, timeouts
+└── errors.py           # MCPConnectionError / UnknownToolError / ToolValidationError
+mcp_server/             # ✅ Phase 3 — FastMCP server, 10 tools over stdio
+├── server.py           # create_server()/main(): bootstrap + tool registration
+├── employee_tools.py   # get_employee_details, search_employees, get_manager_details
+├── leave_tools.py      # balance/history/status/submit/cancel
+├── policy_tools.py     # search_hr_policies, get_policy_details
+├── common.py           # success/error envelopes, actor resolution, validation
+└── approval_tools.py   # (intentionally not created — see Section 10 notes)
 services/               # ✅ Phase 2 — RBAC enforced via Actor (session identity)
 ├── employee_service.py # get/search/manager details
 ├── leave_service.py    # balance/history/submit(PENDING)/cancel/decide
@@ -195,21 +202,23 @@ policies/               # HR policy documents (markdown) ✅ Phase 2
 ├── leave_policy.md
 ├── work_from_home_policy.md
 └── employee_handbook.md
-approvals/
-└── approval_manager.py # (planned Phase 6) single-use, server-verified approvals
+approvals/              # ✅ Phase 6
+└── approval_manager.py # payload-bound, owner-only, single-use, expiring approvals
 monitoring/
 ├── execution_logger.py # (planned Phase 8/9 in README roadmap)
 └── trace_manager.py    # (planned)
-tests/                  # ✅ Phase 2: service/db unit tests (46 passing)
+tests/                  # ✅ Phase 2–6: service/db + MCP + agent + approval tests (132 passing)
 ├── test_database.py        # schema, seed idempotency, FK enforcement
 ├── test_employee_service.py
 ├── test_leave_service.py
 ├── test_policy_service.py
-├── test_employee_tools.py  # (planned Phase 3)
-├── test_leave_tools.py     # (planned Phase 3)
-├── test_policy_tools.py    # (planned Phase 3)
-├── test_mcp_client.py      # (planned Phase 4)
-├── test_agent.py           # (planned Phase 5)
+├── test_employee_tools.py  # Phase 3: employee tools via in-process MCP server
+├── test_leave_tools.py     # Phase 3: leave tools incl. submit/cancel + RBAC
+├── test_policy_tools.py    # Phase 3: policy search/details, no fabrication
+├── test_mcp_server.py      # Phase 3: registry (exactly 10 tools), annotations, actor config
+├── test_mcp_client.py      # Phase 4: discovery/execution/errors/lifecycle + real stdio integration
+├── test_approvals.py       # Phase 6: ownership, payload binding/tamper, single-use, expiry, reject-terminal
+├── test_agent.py           # Phase 5: selector cascade, identity pinning, write gate, mocked-LLM agent, conversation
 └── test_end_to_end.py      # (planned Phase 8)
 data/                   # local SQLite database (gitignored)
 docs/
@@ -294,12 +303,39 @@ The application is divided into six independent modules:
 
 ## 8. MCP tools
 
-*(Planned — Phase 3: MCP server; Phase 4: dynamic discovery in the client.)*
+*(Implemented — Phase 3: MCP server in `mcp_server/` (FastMCP, stdio);
+Phase 4: dynamic discovery + execution in `mcp_client/`.)*
 
 Individual business operations are exposed as MCP tools through the official
 Python MCP SDK. Each tool must have: a unique name, a clear description, an
 input JSON schema, input validation, business logic, a structured response,
 error handling, and authorization checks.
+
+**Phase 3 implementation notes:** tools are thin wrappers over the Phase 2
+services and always return a structured envelope — success:
+`{"success": True, ...}` (list results under `results`/`balances` with a
+`count`), failure: `{"success": False, "error": ..., "error_type": ...}`
+mapped from `services/errors.py`. Read tools carry `readOnlyHint=True`;
+`submit_leave_request`/`cancel_leave_request` are flagged as writes
+(cancel also `destructiveHint=True`). The RBAC/requester `Actor` comes from
+server configuration (`HR_ACTOR_ID`/`HR_ACTOR_ROLE` env, default seeded HR
+admin `EMP104`) or `create_server(actor=...)` in tests — never from tool
+arguments; `submit_leave_request` therefore takes no `employee_id`.
+Run standalone with `python -m mcp_server.server` (stdio).
+
+**Phase 4 client notes (`mcp_client/`):** `HRMCPClient` spawns the server
+over stdio (`MCPClientConfig.from_settings()` propagates database/policies/
+actor env), initializes a session, and discovers tools dynamically into a
+`ToolRegistry` (name/description/input schema/`readOnlyHint`; nothing is
+hardcoded — verified with arbitrary fake tool names). `ToolExecutor`
+validates calls client-side against the discovered schema (unknown tool /
+missing required argument ⇒ graceful `ToolResult`, server never called),
+applies a per-call timeout (default 30s), and normalizes results:
+`structuredContent` envelope first, then JSON text, then plain text;
+envelope `success=False` and transport failures both become
+`ToolResult(success=False, ...)` instead of raising. `SyncMCPClient` wraps
+the async client on a background event-loop thread for the sync Streamlit
+UI. Smoke-test with `python -m mcp_client.client`.
 
 | Tool name | Purpose | Operation |
 |---|---|---|
@@ -343,8 +379,28 @@ question to a specific tool.
 
 ## 9. Agentic AI workflow
 
-*(Planned — Phase 5.)* The agent dynamically selects tools instead of
-hardcoding conditions for every question.
+*(Implemented — Phase 5: `agent/`.)* The agent dynamically selects tools
+instead of hardcoding conditions for every question.
+
+**Phase 5 implementation notes (model tag tested first, as required):**
+live probes against Ollama 0.31.1 showed the configured default
+`qwen2.5-coder:latest` does **not** return structured `tool_calls` — it
+emits the call as JSON text in message content — while `llama3.2:latest`
+returns proper structured `tool_calls`. `ToolSelector` therefore uses a
+validated cascade: (1) native `tool_calls`, (2) content-JSON parsing,
+(3) structured-output (`format=json`) adapter — every candidate checked
+against the dynamically discovered registry (unknown/hallucinated tool
+names are rejected, never executed; arguments are sanitized to the
+discovered schema). Prose answers from the model are verified by the
+adapter before acceptance, because the coder tag was observed inventing
+HR numbers in prose on follow-ups. Identity: the agent pins the
+`employee_id` argument to the session actor for `employee` users
+(managers/HR may query others; server RBAC decides) — LLM-supplied IDs are
+never trusted. Write tools are blocked by default (`allow_writes=False`)
+pending the Phase 6 approval gate. Live smoke (real Ollama + real MCP
+server): "casual leaves?" → `get_leave_balance` → "8 available"; follow-up
+"sick leaves?" → tool via adapter → "8 available"; policy question →
+`search_hr_policies` with source citation.
 
 **Worked example — *"How many casual leaves do I have?"***
 
@@ -374,8 +430,27 @@ operation failed.
 
 ## 10. Human-in-the-loop approval
 
-*(Planned — Phase 6.)* Sensitive write operations must not execute
-automatically.
+*(Implemented — Phase 6: `approvals/ApprovalManager` + agent integration;
+the Streamlit buttons that call it arrive in Phase 7.)* Sensitive write
+operations must not execute automatically.
+
+**Phase 6 implementation notes:** when the agent selects a write tool it
+creates a pending approval and returns `status="pending_approval"` with a
+preview (tool, arguments, requester, summary, expiry) — nothing executes.
+`HRAgent.approve_approval(token)` (called by the human-facing layer, never
+by the LLM) validates ownership (same authenticated actor), payload hash
+(SHA-256 over tool+arguments+requester; mutation voids the token), expiry
+(default TTL 300s), and state, then consumes the token for **exactly one**
+execution (`PENDING → APPROVED → EXECUTED`). `reject_approval` is terminal
+and guarantees no execution. Approval state is process-local in-memory
+(persisting it is a Phase 8 option; the API would not change). Deliberate
+deviation from the earlier layout sketch: **no approval MCP tools are
+exposed to the LLM** (`mcp_server/approval_tools.py` not created) — an
+LLM-callable approve tool would let the model approve its own actions,
+violating the guarantee below. `allow_writes=True` remains as an explicit
+dev/test auto-approve shortcut. Live-verified: ask → pending (DB
+unchanged) → approve → exactly one PENDING leave row → second approve
+rejected with no duplicate.
 
 **Example — *"Apply for casual leave for January 5 to January 7"*:**
 
@@ -499,10 +574,10 @@ business-logic problem.
 |---|---|---|
 | 1 — Environment setup | Python venv, dependencies (`requirements.txt`), project structure, `.env.example` | ✅ Done |
 | 2 — Database & business services | SQLite schema, seed data, employee/leave/policy services, unit tests | ✅ Done (`config/settings.py`, `database/`, `services/`, `policies/*.md`, 46 tests) |
-| 3 — MCP server | 10 HR tools, schemas + validation, tested independently | Planned |
-| 4 — MCP client | Dynamic tool discovery and execution over an MCP-supported transport | Planned |
-| 5 — Agent + Ollama/Qwen | Orchestration, tool selection/calling (exact model tag tested first), multi-turn conversation, error handling | Planned |
-| 6 — Human-in-the-loop approval | Approval preview, payload-bound single-use approval state, execute writes only after approval | Planned |
+| 3 — MCP server | 10 HR tools, schemas + validation, tested independently | ✅ Done (`mcp_server/`, FastMCP/stdio, 32 MCP tests; stdio client smoke-verified) |
+| 4 — MCP client | Dynamic tool discovery and execution over an MCP-supported transport | ✅ Done (`mcp_client/`, stdio; `ToolRegistry` + validating executor, async + sync facades, 16 tests incl. real-server integration) |
+| 5 — Agent + Ollama/Qwen | Orchestration, tool selection/calling (exact model tag tested first), multi-turn conversation, error handling | ✅ Done (`agent/` + `config/model_config.py`; tag behavior verified live — coder needs adapters, llama3.2 native; 25 tests + live smoke) |
+| 6 — Human-in-the-loop approval | Approval preview, payload-bound single-use approval state, execute writes only after approval | ✅ Done (`approvals/ApprovalManager` + agent pending/approve/reject flow, 13 tests + live smoke; UI buttons in Phase 7) |
 | 7 — Streamlit UI | Chat, dashboard, approval center, monitoring | Planned |
 | 8 — Testing & validation | Unit, MCP integration, tool-selection, end-to-end, authorization/security, edge-case tests | Planned |
 | 9 — Documentation & finalization | Architecture docs, setup, tool contracts, screenshots/examples, GitHub-ready repo | Planned (this file is part of it) |
@@ -515,11 +590,18 @@ business-logic problem.
 
 ## 16. Testing scenarios
 
-*(Phase 2 unit tests implemented — `tests/test_database.py`,
+*(Phase 2 + 3 + 4 + 5 + 6 tests implemented — `tests/test_database.py`,
 `test_employee_service.py`, `test_leave_service.py`, `test_policy_service.py`,
-46 passing; MCP/agent/end-to-end suites arrive with Phases 3–8.)* Use
+`test_employee_tools.py`, `test_leave_tools.py`, `test_policy_tools.py`,
+`test_mcp_server.py`, `test_mcp_client.py`, `test_agent.py`,
+`test_approvals.py`; 132 passing. End-to-end suite arrives with Phase 8.)* Use
 isolated test databases (per-test temp SQLite file) and mock LLM responses
-where appropriate.
+where appropriate. MCP tools are tested in-process via FastMCP
+`call_tool`/`list_tools` against the isolated DB with an injected actor;
+the MCP client is tested with a fake duck-typed session plus real stdio
+integration tests against a spawned server; the agent is tested with a
+scripted fake LLM + fake tool caller (the live Ollama smoke test is run
+manually, not in pytest, to keep the suite fast/offline).
 
 | Test scenario | Expected result |
 |---|---|
@@ -544,23 +626,28 @@ tool-selection and approval-workflow tests), `test_end_to_end.py`.
 
 ## 17. Current status and first milestone
 
-**Today:** Phases 1–2 complete — venv, pinned dependencies, directory
+**Today:** Phases 1–6 complete — venv, pinned dependencies, directory
 skeleton, `.env.example`; SQLite schema (7 tables) with fictional seed data
 (5 employees, 3 departments, 15 leave balances, 3 leave requests, 3 policies
 in `data/hr.db`); `EmployeeService` / `LeaveService` / `PolicyService` with
 RBAC enforced via an `Actor` (authenticated session identity); sample policy
-documents in `policies/`; 46 unit tests passing (`python -m pytest tests -q`).
+documents in `policies/`; MCP server exposing 10 HR tools (Phase 3); MCP
+client with dynamic discovery/execution over stdio (Phase 4); agent with
+Ollama/Qwen tool selection (validated cascade), identity pinning, and
+multi-turn conversation (Phase 5); human-in-the-loop approval for writes
+(payload-bound single-use tokens, Phase 6); 132 tests passing
+(`python -m pytest tests -q`).
 Re-seed anytime with `python -m database.seed_data --force`.
 
 **Milestone 1 target outcome** (before advanced features):
 
-- [ ] Ollama successfully runs Qwen 2.5
-- [ ] MCP server starts successfully
-- [ ] MCP client connects to the server
-- [ ] Client dynamically discovers HR tools
-- [ ] Employee information tool executes successfully
-- [ ] Leave balance is retrieved from SQLite
-- [ ] AI generates a natural-language response
+- [x] Ollama successfully runs Qwen 2.5 (qwen2.5-coder tested live, Phase 5)
+- [x] MCP server starts successfully (Phase 3)
+- [x] MCP client connects to the server (Phase 4, stdio)
+- [x] Client dynamically discovers HR tools (Phase 4, no hardcoded list)
+- [x] Employee information tool executes successfully (Phase 3/4 tests)
+- [x] Leave balance is retrieved from SQLite (via MCP tool, Phase 3/4 tests)
+- [x] AI generates a natural-language response (Phase 5 live smoke: balance/policy Q&A via tools)
 - [ ] Streamlit displays the result
 
 Once this works, extend the same architecture to leave submission, approval

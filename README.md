@@ -62,15 +62,15 @@ Built bottom-up, one verified phase at a time:
 
 1. ~~**Phase 1 — Environment setup**~~ ✅ done: Python venv, dependencies, project structure
 2. ~~**Phase 2 — Database & business services**~~ ✅ done: SQLite schema, fictional seed data, employee/leave/policy services with RBAC, 46 unit tests
-3. **Phase 3 — MCP server** (10 HR tools, tested independently)
-4. **Phase 4 — MCP client** (dynamic tool discovery/execution)
-5. **Phase 5 — Agent + Ollama/Qwen** (tool selection/calling; exact model tag tested first)
-6. **Phase 6 — Human-in-the-loop approval** for write operations
+3. ~~**Phase 3 — MCP server**~~ ✅ done: FastMCP server (`mcp_server/`, stdio) exposing all 10 HR tools with schemas/validation and structured success/error envelopes, 32 MCP tests (78 total passing)
+4. ~~**Phase 4 — MCP client**~~ ✅ done: stdio client (`mcp_client/`) with dynamic tool discovery (no hardcoded tools), schema-validated execution with structured results and graceful errors, async + sync facades, 16 client tests (94 total passing)
+5. ~~**Phase 5 — Agent + Ollama/Qwen**~~ ✅ done: custom agent (`agent/`) with Ollama client, dynamic validated tool selection (native `tool_calls` → content-JSON adapter → structured-output adapter; verified `qwen2.5-coder` needs the adapters, `llama3.2` works natively), session-identity pinning, multi-turn conversation, graceful LLM/tool errors, writes blocked pending Phase 6 approval; 25 agent tests (119 total passing) + live end-to-end smoke verified
+6. ~~**Phase 6 — Human-in-the-loop approval**~~ ✅ done: `approvals/ApprovalManager` — payload-bound (SHA-256), owner-only, single-use, expiring approval tokens; agent returns a preview (`pending_approval`) and executes writes only on explicit human approve (exactly once), reject guarantees no execution; 13 approval tests (132 total passing) + live smoke verified
 7. **Phase 7 — Streamlit UI** (chat, dashboard, approval center, monitoring)
 8. **Phase 8 — Testing & validation**
 9. **Phase 9 — Documentation & finalization**
 
-## Getting started (Phase 2 — current status)
+## Getting started (Phase 6 — current status)
 
 **Prerequisites:** Python 3.10+, [Ollama](https://ollama.com) installed.
 
@@ -91,8 +91,18 @@ Copy-Item .env.example .env
 # 5. Create + seed the local SQLite database (fictional data; --force re-seeds)
 .\.venv\Scripts\python.exe -m database.seed_data --force
 
-# 6. Run the Phase 2 unit tests
+# 6. Run the tests (Phase 2 services + Phase 3 MCP tools)
 .\.venv\Scripts\python.exe -m pytest tests -q
+
+# 7. (Optional) run the MCP server standalone over stdio
+#    Actor for RBAC comes from HR_ACTOR_ID/HR_ACTOR_ROLE env (default EMP104/hr_admin).
+.\.venv\Scripts\python.exe -m mcp_server.server
+
+# 8. (Optional) smoke-test the Phase 4 MCP client (discovers tools + runs one call)
+.\.venv\Scripts\python.exe -m mcp_client.client
+
+# 9. Ask the Phase 5 agent a question (needs Ollama running + model pulled, step 3 in docs below)
+.\.venv\Scripts\python.exe -m agent.hr_agent "How many casual leaves do I have?"
 ```
 
 **LLM model:** a Qwen 2.5 model must be available in Ollama before Phase 5, e.g.:
@@ -115,6 +125,7 @@ All configuration is via environment variables — see [`.env.example`](.env.exa
 | `OLLAMA_MODEL` | `qwen2.5-coder:latest` | Model tag used by the agent |
 | `DATABASE_PATH` | `data/hr.db` | SQLite database file |
 | `POLICIES_DIR` | `policies` | HR policy documents directory |
+| `HR_ACTOR_ID` / `HR_ACTOR_ROLE` | `EMP104` / `hr_admin` | Phase 3 standalone MCP server actor (RBAC identity; Phase 7 session replaces it) |
 
 Never commit `.env` — it is gitignored.
 
